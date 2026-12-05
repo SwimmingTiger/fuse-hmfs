@@ -86,6 +86,71 @@ The `+ blocks_per_seg` term is the *second copy* of the NAT block; which copy is
 current is recorded in the checkpoint bitmap.  Ignoring it works on some images
 and fails mysteriously on others.
 
+### Bitmap bit order (easy to get wrong)
+
+f2fs bitmaps are **most-significant-bit first inside each byte**:
+
+```
+bit(nr) = (p[nr >> 3] >> (7 - (nr & 7))) & 1
+```
+
+This is the convention of `f2fs_test_bit()` in both the kernel and
+f2fs-tools — it is *not* the usual little-endian `test_bit()` encoding.  Using
+the LSB-first convention silently selects the wrong NAT copy for a small number
+of inodes, which then parse as garbage (and can crash a naive reader).
+
+### Where the NAT version bitmap lives
+
+Depends on the checkpoint layout (see `__bitmap_ptr()` in f2fs):
+
+| condition | NAT bitmap | SIT bitmap |
+|---|---|---|
+| large-NAT layout | `ckpt + 196` (4 bytes at 192 are reserved/CRC) | immediately after the NAT bitmap |
+| `cp_payload == 0` | `ckpt + 192 + sit_ver_bitmap_bytesize` | `ckpt + 192` |
+
+Mainline f2fs marks the large-NAT layout with `CP_LARGE_NAT_BITMAP_FLAG`
+(0x400) and checks `checksum_offset == CP_BITMAP_OFFSET` (192) before adding the
+4-byte skip.  **HarmonyOS does not set 0x400**; on the reference image
+`ckpt_flags = 0x2044`, i.e. a private bit 0x2000 marks the same layout and
+`checksum_offset == 192`, so the bitmaps start at **196**.  The sizes confirm it:
+this image has `nat_ver_bitmap_bytesize = 13312`, which cannot start at 192
+without overlapping the SIT bitmap in the next block.
+
+Practical consequence: f2fs-tools 1.17 does not know about 0x2000, reads the
+bitmaps at 192 and therefore selects the *stale* copy of a subset of NAT blocks.
+It then reports `Invalid sit bitmap` for perfectly good inodes.  Do not treat
+those messages as authoritative on HarmonyOS images.
+
+HarmonyOS images normally have `cp_payload > 0` (e.g. 3), so the NAT bitmap
+starts **right after the 192-byte checkpoint struct**, not after the SIT bitmap.
+A reader that assumes "SIT first" misplaces every NAT bit.
+
+### Case study: the 4-byte bitmap offset
+
+The first version of this reader started the NAT bitmap at 192 for every image.
+On the reference HarmonyOS image that shifted the bitmap by 4 bytes and made a
+subset of NAT lookups select the stale copy.  Symptoms: ~800 `EIO`s while
+walking the tree, and `f2fs-tools` "confirmed" them with `Invalid sit bitmap`
+because it makes the same mistake (unknown 0x2000 flag).
+
+Evidence that 196 is correct and 192 is not:
+
+* for the affected inodes, the 192 copy points at a block that is free or has
+  been reused (its footer `nid` does not match), while the 196 copy has a valid
+  footer and a sane mode;
+* with the bitmap at 196, **10/10** sampled "broken" entries resolve to live
+  directories with hundreds of children each, and **8/8** known-good inodes
+  still resolve; with 192 only 4/10 do;
+* the directory in question (`shader_cache/.../super_cache`) has 64 shard
+  directories of identical shape — having 11 of them point at freed blocks is
+  not a plausible filesystem state;
+* `nat_ver_bitmap_bytesize = 13312` cannot start at 192 without overlapping the
+  SIT bitmap, so the 192 layout is arithmetically impossible for this image.
+
+Genuine stale entries can still exist after a crash, and `mount.hmfs` validates
+`footer.nid == nid` to avoid parsing unrelated block content — but they are not
+what produced the original error storm.
+
 ### NAT journal
 
 Recent updates may not be in the NAT area at all; they live in the checkpoint's

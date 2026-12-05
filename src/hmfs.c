@@ -44,6 +44,11 @@
 #define FADVISE_ENCRYPT_BIT     0x04
 #define FADVISE_ENC_NAME_BIT    0x08
 
+/* maximum logical block index addressable by the inode's pointer layout */
+#define MAX_FILE_BLOCKS ((uint64_t)DEF_ADDRS_PER_INODE + 2 * ADDRS_PER_BLOCK + \
+			 2 * (uint64_t)ADDRS_PER_BLOCK * NIDS_PER_BLOCK + \
+			 (uint64_t)ADDRS_PER_BLOCK * NIDS_PER_BLOCK * NIDS_PER_BLOCK)
+
 #define SIZE_OF_DIR_ENTRY       11
 #define F2FS_SLOT_LEN           8
 #define NR_DENTRY_IN_BLOCK      214
@@ -55,7 +60,9 @@
 #define SUM_ENTRIES_SIZE        (SUMMARY_SIZE * ENTRIES_IN_SUM) /* 3584 */
 #define SUM_JOURNAL_SIZE        (HMFS_BLKSIZE - 5 - SUM_ENTRIES_SIZE) /* 507 */
 #define NAT_JOURNAL_ENTRIES     ((SUM_JOURNAL_SIZE - 2) / 13)
+#define CP_LARGE_NAT_BITMAP_FLAG 0x00000400u
 #define CP_COMPACT_SUM_FLAG     0x00000004u
+#define CP_BITMAP_OFFSET        192
 
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
 
@@ -96,6 +103,7 @@ struct hmfs_fs {
 	uint64_t block_count;
 	uint32_t cp_blkaddr, nat_blkaddr, sit_blkaddr, ssa_blkaddr, main_blkaddr;
 	uint32_t root_ino, feature;
+	uint32_t cp_payload, ckpt_cksum_off;
 
 	uint64_t cp_ver;
 	uint32_t cp_base;
@@ -267,6 +275,7 @@ static int load_checkpoint(struct hmfs_fs *fs, char *err, size_t errlen)
 	fs->main_blkaddr = le32(sb + 92);
 	fs->root_ino   = le32(sb + 96);
 	fs->feature    = le32(sb + 2180);
+	fs->cp_payload = le32(sb + 1664);
 	if (!fs->root_ino)
 		fs->root_ino = 3;
 
@@ -292,6 +301,7 @@ static int load_checkpoint(struct hmfs_fs *fs, char *err, size_t errlen)
 			fs->cp_start_sum = le32(hdr + 140);
 			fs->sit_bm_size = sit;
 			fs->nat_bm_size = nat;
+			fs->ckpt_cksum_off = le32(hdr + 164);
 		}
 	}
 	if (best_base < 0) {
@@ -325,7 +335,44 @@ static int load_checkpoint(struct hmfs_fs *fs, char *err, size_t errlen)
 		free(sbuf);
 		return -1;
 	}
-	memcpy(fs->nat_bitmap, cp + 192 + fs->sit_bm_size, fs->nat_bm_size);
+	/*
+	 * Location of the NAT version bitmap (see __bitmap_ptr() in f2fs):
+	 *  - large NAT bitmap: ckpt + 192 (+4 when the checksum sits right after
+	 *    the bitmap offset); SIT bitmap follows the NAT one
+	 *  - cp_payload > 0:   NAT bitmap right after the checkpoint struct,
+	 *    SIT bitmap in the next block
+	 *  - otherwise:        SIT bitmap first, then the NAT bitmap
+	 */
+	size_t nat_base;
+	if (fs->cp_flags & CP_LARGE_NAT_BITMAP_FLAG)
+		nat_base = CP_BITMAP_OFFSET;
+	else if (fs->cp_payload > 0)
+		nat_base = CP_BITMAP_OFFSET;
+	else
+		nat_base = CP_BITMAP_OFFSET + fs->sit_bm_size;
+	/* the checkpoint CRC is stored at checksum_offset; when it sits right
+	 * at CP_BITMAP_OFFSET it occupies 4 bytes before the bitmaps */
+	/*
+	 * HarmonyOS uses the "large NAT bitmap" checkpoint layout and marks it
+	 * with 0x2000 in ckpt_flags (mainline f2fs uses 0x400 for the same
+	 * layout, which HarmonyOS does not set).  In that layout the 4 bytes at
+	 * checksum_offset (== 192) precede the bitmaps, so the NAT bitmap starts
+	 * at 196; the SIT bitmap follows the NAT one.
+	 *
+	 * Getting this wrong by 4 bytes shifts every bitmap bit and makes a
+	 * subset of NAT blocks select the other (stale) copy: deleted inodes come
+	 * back and live ones turn into EIO.
+	 */
+	if (fs->ckpt_cksum_off == CP_BITMAP_OFFSET ||
+	    (fs->cp_flags & 0x2000))
+		nat_base += sizeof(uint32_t);
+	if (nat_base + fs->nat_bm_size > (size_t)nblk * HMFS_BLKSIZE) {
+		snprintf(err, errlen, "NAT bitmap outside checkpoint payload");
+		free(cp);
+		free(sbuf);
+		return -1;
+	}
+	memcpy(fs->nat_bitmap, cp + nat_base, fs->nat_bm_size);
 	free(cp);
 	free(sbuf);
 	return 0;
@@ -372,9 +419,13 @@ static void load_nat_journal(struct hmfs_fs *fs)
 
 /* ------------------------------------------------------------- NAT lookup */
 
+/*
+ * f2fs bitmaps are stored big-endian *within a byte* (see f2fs_test_bit()),
+ * unlike the usual little-endian test_bit() encoding.
+ */
 static inline int bm_bit(const uint8_t *bm, uint64_t idx)
 {
-	return (bm[idx >> 3] >> (idx & 7)) & 1;
+	return (bm[idx >> 3] >> (7 - (idx & 7))) & 1;
 }
 
 static int nat_lookup(struct hmfs_fs *fs, uint32_t nid,
@@ -421,12 +472,18 @@ static int node_block(struct hmfs_fs *fs, uint32_t nid, uint8_t *out)
 		return ret;
 	if (blk == 0 || blk >= 0xFFFFFFFCu)
 		return -ENOENT;
-	return fs_block(fs, blk, out);
+	ret = fs_block(fs, blk, out);
+	if (ret)
+		return ret;
+	/* reject stale NAT entries: a node block always carries its own nid */
+	if (le32(out + FOOTER_OFF) != nid)
+		return -EIO;
+	return 0;
 }
 
 /* ------------------------------------------------------------------ inode */
 
-static void inode_parse(struct hmfs_fs *fs, uint32_t ino, const uint8_t *b,
+static int inode_parse(struct hmfs_fs *fs, uint32_t ino, const uint8_t *b,
 			struct hmfs_inode *in)
 {
 	memset(in, 0, sizeof(*in));
@@ -455,9 +512,28 @@ static void inode_parse(struct hmfs_fs *fs, uint32_t ino, const uint8_t *b,
 		in->inline_xattr = DEFAULT_INLINE_XATTR;
 	}
 	in->addrs_per_inode = DEF_ADDRS_PER_INODE - in->extra - in->inline_xattr;
+	memcpy(in->node, b, HMFS_BLKSIZE);
+
+	/* sanity: corrupt inodes must not be walked further */
+	if (in->extra < 0 || in->extra >= DEF_ADDRS_PER_INODE ||
+	    in->inline_xattr < 0 || in->inline_xattr > DEF_ADDRS_PER_INODE ||
+	    in->extra + in->inline_xattr >= DEF_ADDRS_PER_INODE)
+		return -EIO;
+	if (in->addrs_per_inode < 0)
+		in->addrs_per_inode = 0;
+	switch (in->mode & S_IFMT) {
+	case S_IFREG: case S_IFDIR: case S_IFLNK:
+	case S_IFCHR: case S_IFBLK: case S_IFIFO: case S_IFSOCK:
+		break;
+	default:
+		return -EIO;
+	}
+	if (in->size > fs->block_count * (uint64_t)HMFS_BLKSIZE)
+		return -EIO;
+
 	in->encrypted = (in->advise & FADVISE_ENCRYPT_BIT) != 0;
 	in->enc_name = (in->advise & FADVISE_ENC_NAME_BIT) != 0;
-	memcpy(in->node, b, HMFS_BLKSIZE);
+	return 0;
 }
 
 int hmfs_inode(struct hmfs_fs *fs, uint32_t ino, struct hmfs_inode *out)
@@ -495,8 +571,12 @@ int hmfs_inode(struct hmfs_fs *fs, uint32_t ino, struct hmfs_inode *out)
 			*pp = e->hnext;
 	}
 	LRU_UNLINK(fs->ic_head, fs->ic_tail, e);
+	int pr = inode_parse(fs, ino, blk, &e->in);
+	if (pr) {
+		pthread_mutex_unlock(&fs->lock);
+		return pr;
+	}
 	e->ino = ino;
-	inode_parse(fs, ino, blk, &e->in);
 	e->stamp = ++fs->tick;
 	e->hnext = fs->ic_hash[h];
 	fs->ic_hash[h] = e;
@@ -785,7 +865,11 @@ static int build_dir(struct hmfs_fs *fs, const struct hmfs_inode *in,
 		if (ret)
 			goto fail;
 	} else {
+		if (in->size > fs->block_count * (uint64_t)HMFS_BLKSIZE)
+			return -EIO;
 		uint64_t nblocks = (in->size + HMFS_BLKSIZE - 1) / HMFS_BLKSIZE;
+		if (nblocks > MAX_FILE_BLOCKS)
+			nblocks = MAX_FILE_BLOCKS;
 		for (uint64_t k = 0; k < nblocks; k++) {
 			uint32_t addr = data_block(fs, in, k);
 			uint8_t blk[HMFS_BLKSIZE];

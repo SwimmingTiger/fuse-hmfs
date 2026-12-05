@@ -169,6 +169,20 @@ tests/run.sh      self-contained test
   but compression is not actually applied, so files read normally.
 * No xattrs, ACLs, quotas or fs-verity information is exposed.
 
+## Troubleshooting
+
+* **`Transport endpoint is not connected`** — the FUSE daemon died (or was
+  killed).  `sudo mount.hmfs -u <dir>` to clean the mount, then mount again.
+* **`EIO` on some `stat`/`find` entries** — on HarmonyOS images this usually
+  means the reader missed the 4-byte bitmap offset (see
+  `docs/ON-DISK-FORMAT.md`); `f2fs-tools` makes the same mistake and prints
+  `Invalid sit bitmap`.  Genuine stale entries after a crash are also possible
+  but much rarer.
+* **`EIO` when reading a file** — it is fscrypt-encrypted; content keys are in
+  the device TEE.  Use `-o raw` to get the ciphertext.
+* **Log noise** — the mount helper logs to `/tmp/hmfs-fuse.log` when started via
+  `mount.hmfs` in the foreground with `-d`.
+
 Contributions welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
