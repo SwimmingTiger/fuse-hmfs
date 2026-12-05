@@ -28,7 +28,8 @@ struct hmfs_inode {
 	uint32_t pino;
 	int extra;              /* extra attr size, in 4-byte words */
 	int inline_xattr;       /* inline xattr addrs (default 50) */
-	int addrs_per_inode;    /* data pointers inside the inode */
+	int addrs_per_inode;
+	uint32_t data_per_node;    /* data pointers inside the inode */
 	int encrypted;          /* content is fscrypt-encrypted */
 	int enc_name;           /* name is fscrypt-encrypted */
 	uint8_t node[HMFS_BLKSIZE]; /* raw inode block (i_addr / i_nid live here) */

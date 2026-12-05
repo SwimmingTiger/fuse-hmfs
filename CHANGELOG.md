@@ -18,6 +18,9 @@ Initial release.
 * Correct handling of the f2fs bitmap bit order (MSB-first) and of the
   checkpoint NAT-bitmap location when `cp_payload > 0` (NAT bitmap first,
   SIT bitmap in the next block).
+* Compressed files (`F2FS_COMPR_FL`) round `addrs_per_inode`/`addrs_per_node`
+  down to the compression cluster size (861→856, 1018→1016); without this
+  every block past ~3.4 MB maps five blocks late and large files read garbage.
 * HarmonyOS large-NAT checkpoint layout: the bitmaps start 4 bytes after
   `CP_BITMAP_OFFSET` (private `ckpt_flags` bit 0x2000), which f2fs-tools 1.17
   misses; without this a subset of NAT lookups returns stale blocks.

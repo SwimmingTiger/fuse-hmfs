@@ -28,6 +28,8 @@
 #define DEF_ADDRS_PER_INODE     923
 #define ADDRS_PER_BLOCK         1018
 #define NIDS_PER_BLOCK          1018
+#define F2FS_COMPR_FL           0x00000004
+#define I_LOG_CLUSTER_OFF       393
 #define I_ADDR_OFF              360
 #define I_NID_OFF               (I_ADDR_OFF + DEF_ADDRS_PER_INODE * 4) /* 4052 */
 #define FOOTER_OFF              (HMFS_BLKSIZE - 24)
@@ -512,6 +514,7 @@ static int inode_parse(struct hmfs_fs *fs, uint32_t ino, const uint8_t *b,
 		in->inline_xattr = DEFAULT_INLINE_XATTR;
 	}
 	in->addrs_per_inode = DEF_ADDRS_PER_INODE - in->extra - in->inline_xattr;
+	in->data_per_node = ADDRS_PER_BLOCK;
 	memcpy(in->node, b, HMFS_BLKSIZE);
 
 	/* sanity: corrupt inodes must not be walked further */
@@ -530,6 +533,16 @@ static int inode_parse(struct hmfs_fs *fs, uint32_t ino, const uint8_t *b,
 	}
 	if (in->size > fs->block_count * (uint64_t)HMFS_BLKSIZE)
 		return -EIO;
+
+	/* compressed regular files round their address counts down to the
+	 * compression cluster size; the kernel and f2fs-tools do the same */
+	if (S_ISREG(in->mode) && (in->flags & F2FS_COMPR_FL)) {
+		unsigned int cl = 1u << (in->node[I_LOG_CLUSTER_OFF] & 7);
+		if (cl > 1 && cl <= 256) {
+			in->addrs_per_inode &= ~(int)(cl - 1);
+			in->data_per_node = ADDRS_PER_BLOCK & ~(cl - 1);
+		}
+	}
 
 	in->encrypted = (in->advise & FADVISE_ENCRYPT_BIT) != 0;
 	in->enc_name = (in->advise & FADVISE_ENC_NAME_BIT) != 0;
@@ -616,21 +629,22 @@ static uint32_t data_block(struct hmfs_fs *fs, const struct hmfs_inode *in,
 		return inode_addr(in, (uint32_t)idx);
 	idx -= n;
 
-	if (idx < ADDRS_PER_BLOCK) {
+	const uint32_t dpn = in->data_per_node;
+	if (idx < dpn) {
 		nid = inode_nid(in, 0);
 		return node_addr_at(fs, nid, (uint32_t)idx);
 	}
-	idx -= ADDRS_PER_BLOCK;
-	if (idx < ADDRS_PER_BLOCK) {
+	idx -= dpn;
+	if (idx < dpn) {
 		nid = inode_nid(in, 1);
 		return node_addr_at(fs, nid, (uint32_t)idx);
 	}
-	idx -= ADDRS_PER_BLOCK;
+	idx -= dpn;
 
-	const uint64_t span = (uint64_t)NIDS_PER_BLOCK * ADDRS_PER_BLOCK;
+	const uint64_t span = (uint64_t)NIDS_PER_BLOCK * dpn;
 	if (idx < span) {
-		uint32_t i1 = (uint32_t)(idx / ADDRS_PER_BLOCK);
-		uint32_t j = (uint32_t)(idx % ADDRS_PER_BLOCK);
+		uint32_t i1 = (uint32_t)(idx / dpn);
+		uint32_t j = (uint32_t)(idx % dpn);
 		nid = inode_nid(in, 2);
 		uint8_t blk[HMFS_BLKSIZE];
 		if (!nid || node_block(fs, nid, blk))
@@ -640,8 +654,8 @@ static uint32_t data_block(struct hmfs_fs *fs, const struct hmfs_inode *in,
 	}
 	idx -= span;
 	if (idx < span) {
-		uint32_t i1 = (uint32_t)(idx / ADDRS_PER_BLOCK);
-		uint32_t j = (uint32_t)(idx % ADDRS_PER_BLOCK);
+		uint32_t i1 = (uint32_t)(idx / dpn);
+		uint32_t j = (uint32_t)(idx % dpn);
 		nid = inode_nid(in, 3);
 		uint8_t blk[HMFS_BLKSIZE];
 		if (!nid || node_block(fs, nid, blk))
@@ -650,12 +664,12 @@ static uint32_t data_block(struct hmfs_fs *fs, const struct hmfs_inode *in,
 		return node_addr_at(fs, dn, j);
 	}
 	idx -= span;
-	const uint64_t dspan = (uint64_t)NIDS_PER_BLOCK * NIDS_PER_BLOCK * ADDRS_PER_BLOCK;
+	const uint64_t dspan = (uint64_t)NIDS_PER_BLOCK * NIDS_PER_BLOCK * dpn;
 	if (idx < dspan) {
-		uint32_t i1 = (uint32_t)(idx / ((uint64_t)NIDS_PER_BLOCK * ADDRS_PER_BLOCK));
-		uint32_t rest = (uint32_t)(idx % ((uint64_t)NIDS_PER_BLOCK * ADDRS_PER_BLOCK));
-		uint32_t i2 = rest / ADDRS_PER_BLOCK;
-		uint32_t j = rest % ADDRS_PER_BLOCK;
+		uint32_t i1 = (uint32_t)(idx / ((uint64_t)NIDS_PER_BLOCK * dpn));
+		uint32_t rest = (uint32_t)(idx % ((uint64_t)NIDS_PER_BLOCK * dpn));
+		uint32_t i2 = rest / dpn;
+		uint32_t j = rest % dpn;
 		nid = inode_nid(in, 4);
 		uint8_t blk[HMFS_BLKSIZE], blk1[HMFS_BLKSIZE];
 		if (!nid || node_block(fs, nid, blk))
@@ -868,8 +882,12 @@ static int build_dir(struct hmfs_fs *fs, const struct hmfs_inode *in,
 		if (in->size > fs->block_count * (uint64_t)HMFS_BLKSIZE)
 			return -EIO;
 		uint64_t nblocks = (in->size + HMFS_BLKSIZE - 1) / HMFS_BLKSIZE;
-		if (nblocks > MAX_FILE_BLOCKS)
-			nblocks = MAX_FILE_BLOCKS;
+		uint64_t maxb = (uint64_t)in->addrs_per_inode +
+				2ull * in->data_per_node +
+				2ull * in->data_per_node * NIDS_PER_BLOCK +
+				(uint64_t)in->data_per_node * NIDS_PER_BLOCK * NIDS_PER_BLOCK;
+		if (nblocks > maxb)
+			nblocks = maxb;
 		for (uint64_t k = 0; k < nblocks; k++) {
 			uint32_t addr = data_block(fs, in, k);
 			uint8_t blk[HMFS_BLKSIZE];
