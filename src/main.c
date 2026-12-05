@@ -56,7 +56,7 @@ static void usage(FILE *out)
 "  mount.hmfs --cat <device> <path>      # writes file to stdout\n"
 "\n"
 "Also usable via mount(8):\n"
-"  mount -t hmos /dev/nvme1n1p118 /mnt/hmfs -o ro,allow_other\n"
+"  mount -t hmfs /dev/nvme1n1p118 /mnt/hmfs -o ro,allow_other\n"
 "\n"
 "Options (comma separated, after -o):\n"
 "  allow_other         let other users access the mount\n"
