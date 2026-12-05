@@ -1,0 +1,4 @@
+/mount.hmfs
+*.o
+*.d
+/tests/*.img

@@ -1,0 +1,165 @@
+.TH MOUNT.HMFS 8 "2026-12-06" "mount.hmfs 0.1.0" "System Administration"
+.SH NAME
+mount.hmfs \- read-only FUSE mount for HarmonyOS hmfs (f2fs) volumes
+.SH SYNOPSIS
+.B mount.hmfs
+.RI [ options ]
+.I device
+.I mountpoint
+.br
+.B mount.hmfs
+.B \-u
+.I mountpoint
+.br
+.B mount.hmfs
+.B \-\-info
+.I device
+.br
+.B mount.hmfs
+.B \-\-ls
+.I device
+.I path
+.br
+.B mount.hmfs
+.B \-\-cat
+.I device
+.I path
+.SH DESCRIPTION
+.B mount.hmfs
+mounts a HarmonyOS "hmfs" filesystem (a fork of f2fs, used for
+.I userdata
+on HarmonyOS PCs and 2-in-1 devices) as a read-only FUSE filesystem.
+It parses the on-disk format itself, so it works even when the kernel
+refuses the filesystem because of the f2fs
+.B device_alias
+feature:
+.PP
+.RS
+F2FS-fs (nvme1n1p118): Device aliasing requires a multi-device configuration
+.RE
+.PP
+The device is opened read-only and is never written to, which makes the tool
+suitable for recovery work on original media.
+.PP
+When installed as
+.BR /sbin/mount.hmfs
+it is also usable through
+.BR mount (8):
+.PP
+.RS
+mount \-t hmfs /dev/nvme1n1p118 /mnt/hmfs \-o ro,allow_other
+.RE
+.SH OPTIONS
+Options are given after
+.B \-o
+and are comma separated, following mount(8) conventions.  Unknown options are
+ignored with a warning.
+.TP
+.B allow_other
+Allow access by users other than the one that mounted the filesystem.  Required
+when mounting as root if an ordinary user should be able to read the data.
+.TP
+.BI uid= N
+Present every file as owned by user
+.I N
+and add read permission bits.  Convenient when browsing a foreign filesystem
+whose numeric IDs are meaningless.
+.TP
+.BI offset= N
+Byte offset of the f2fs partition inside a device or disk image.  Use this for
+whole-disk images.
+.TP
+.B nonempty
+Allow mounting over a non-empty directory.
+.TP
+.B raw
+Return ciphertext when reading files protected by fscrypt, instead of failing
+with EIO.
+.TP
+.BI cache_blocks= N
+Number of 4 KiB blocks kept in the block cache (default 4096, i.e. 16 MiB).
+.TP
+.BI cache= MiB
+Same, expressed in MiB.
+.TP
+.B default_permissions
+Let the kernel enforce the mode bits reported by the filesystem (default).
+.TP
+.B nodefault_permissions
+Do not ask the kernel to enforce mode bits.
+.TP
+.BR \-f ", " foreground
+Stay in the foreground.  Useful for debugging or under a supervisor.
+.TP
+.BR \-d ", " debug
+Enable libfuse debug output; implies foreground mode.
+.TP
+.B \-u
+Unmount the filesystem at
+.IR mountpoint .
+.TP
+.B \-\-info
+Print superblock and checkpoint information for
+.I device
+and exit.
+.TP
+.B \-\-ls
+List the directory
+.I path
+on
+.I device
+and exit.
+.TP
+.B \-\-cat
+Write file
+.I path
+from
+.I device
+to standard output and exit.
+.SH EXAMPLES
+.PP
+Mount a HarmonyOS PC userdata partition so that the current user can browse it:
+.PP
+.RS
+sudo mount.hmfs /dev/nvme1n1p118 /mnt/hmfs \-o allow_other,uid=1000
+.RE
+.PP
+Inspect a 485 GB virtual machine image without copying it first:
+.PP
+.RS
+qemu-img info /mnt/hmfs/service/el0/.../img/vm.qcow2
+.RE
+.PP
+Mount a partition from a whole-disk image that starts at 1 MiB:
+.PP
+.RS
+sudo mount.hmfs disk.img /mnt/hmfs \-o offset=1048576
+.RE
+.PP
+Unmount:
+.PP
+.RS
+sudo mount.hmfs \-u /mnt/hmfs
+.RE
+.SH LIMITATIONS
+The filesystem is mounted read-only.
+.PP
+Files encrypted with HarmonyOS fscrypt cannot be decrypted: the class keys are
+wrapped by the device TEE (HUKS) and are bound to the SoC.  Encrypted
+directories can be browsed, but reading their files returns EIO unless the
+.B raw
+option is used.  See
+.I docs/HARMONYOS-ENCRYPTION.md
+in the source tree for the full analysis.
+.PP
+Only 4 KiB blocks are supported.  Multi-device f2fs images are not supported.
+Compressed clusters are not decompressed.  Extended attributes, ACLs and
+fs-verity metadata are not exposed.
+.SH SEE ALSO
+.BR mount (8),
+.BR umount (8),
+.BR fusermount3 (1),
+.BR f2fs (5)
+.SH AUTHOR
+hmosfs contributors.  Licensed under the GNU General Public License v2.0 or
+later.
